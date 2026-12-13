@@ -271,6 +271,10 @@ ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS devices_total int;
 ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS received_total int;
 ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS read_total int;
 ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS clicked_total int;
+-- The language a recipient's copy went in, chosen once at sending: the pop-up shows
+-- it in that language too, whatever the account's language is by then (null:
+-- sent before this, the account's language now).
+ALTER TABLE broadcast_recipients ADD COLUMN IF NOT EXISTS lang text;
 
 -- Deleted accounts, by a hash of their Google account id, for as long as a
 -- session from before could still be shown (DELETED_KEEP_DAYS): such a session

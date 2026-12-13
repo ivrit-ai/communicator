@@ -1316,6 +1316,21 @@ describe("broadcasts, to everyone with a device", () => {
     assert.equal((await app.call("GET", "/api/broadcasts/pending")).status, 401);
   });
 
+  it("stays in the language it was sent in, as its notification did, if the account's changes", async () => {
+    await pool.query("UPDATE users SET locale = 'he' WHERE sub = $1", [users.en.sub]);
+    try {
+      const pending = await app.call("GET", "/api/broadcasts/pending", { cookie: users.en.cookie });
+      assert.deepEqual(pending.json.map((b) => [b.title, b.lang]), [["Hello", "en"]]);
+      const { rows } = await pool.query(
+        "SELECT n.title FROM broadcast_recipients r JOIN notifications n ON n.id = r.notification_id WHERE r.user_sub = $1",
+        [users.en.sub]
+      );
+      assert.deepEqual(rows.map((r) => r.title), ["Hello"]);
+    } finally {
+      await pool.query("UPDATE users SET locale = 'en' WHERE sub = $1", [users.en.sub]);
+    }
+  });
+
   it("follows an anonymous account into the Google account that adopts it", async () => {
     const anonymous = await createUser(pool, { kind: "anonymous" });
     await createDevice(pool, anonymous.sub, push);

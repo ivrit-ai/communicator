@@ -480,9 +480,9 @@ export function adminRoutes(pool) {
         const result = await withTx(pool, async (client) => {
           // Claimed first, as announcements are: one notification an account.
           const claimed = await client.query(
-            `INSERT INTO broadcast_recipients (broadcast_id, user_sub, notification_id)
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-            [broadcastId, user.sub, id]
+            `INSERT INTO broadcast_recipients (broadcast_id, user_sub, notification_id, lang)
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+            [broadcastId, user.sub, id, lang]
           );
           if (!claimed.rowCount) return null;
           const pushed = await insertAndFanOut(client, {
