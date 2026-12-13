@@ -1339,4 +1339,40 @@ describe("broadcasts, to everyone with a device", () => {
     assert.ok(!(await titles()).includes("שוב"));
     assert.ok((await titles()).includes("שלום"));
   });
+
+  it("counts a link opened, once, as read too; only from a recipient", async () => {
+    const counts = async () => {
+      const b = (await list()).find((x) => x.id === first);
+      return { received: b.received, read: b.read, clicked: b.clicked };
+    };
+    const before = await counts();
+    const click = () => app.call("POST", `/api/broadcasts/${first}/click`, { cookie: users.en.cookie });
+    assert.equal((await click()).status, 204);
+    assert.equal((await click()).status, 204);
+    assert.deepEqual(await counts(), { received: before.received, read: before.read + 1, clicked: before.clicked + 1 });
+    assert.deepEqual((await app.call("GET", "/api/broadcasts/pending", { cookie: users.en.cookie })).json.map((b) => b.id).includes(first), false);
+    assert.equal((await app.call("POST", `/api/broadcasts/${first}/click`, { cookie: users.none.cookie })).status, 404);
+    const viaApp = await app.call("POST", `/api/broadcasts/${first}/click`, { bearer: appSession(), origin: APP_ORIGIN });
+    assert.equal(viaApp.status, 204);
+    assert.equal((await counts()).clicked, before.clicked + 2);
+  });
+
+  it("is kept 13 months, then goes with who received it", async () => {
+    const make = async (days) => {
+      const id = `old-${days}`;
+      await pool.query(
+        `INSERT INTO broadcasts (id, created_at, created_by, source_id, he_title, he_body, en_title, en_body, expires_at)
+         VALUES ($1, now() - make_interval(days => $2), 'a@example.com', 'broadcaster', 't', '', 't', '', now())`,
+        [id, days]
+      );
+      await pool.query("INSERT INTO broadcast_recipients (broadcast_id, user_sub, notification_id) VALUES ($1, $2, $3)", [id, users.he.sub, `n-${days}`]);
+      return id;
+    };
+    const old = await make(396);
+    const kept = await make(394);
+    await sweep(pool);
+    const left = async (table, column) => (await pool.query(`SELECT ${column} FROM ${table} WHERE ${column} IN ($1, $2)`, [old, kept])).rows.map((r) => r[column]);
+    assert.deepEqual(await left("broadcasts", "id"), [kept]);
+    assert.deepEqual(await left("broadcast_recipients", "broadcast_id"), [kept]);
+  });
 });

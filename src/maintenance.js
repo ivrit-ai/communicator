@@ -20,6 +20,10 @@ const REVOKED_KEEP_DAYS = 30;
 // app renews none it has seen refused; a little more covers clock skew.
 const DELETED_KEEP_DAYS = 100;
 
+// An admin's broadcast, with who received, read and clicked it: 13 months, so a
+// year can be set against the one before.
+export const BROADCAST_KEEP_DAYS = 395;
+
 export async function sweep(pool) {
   const client = await pool.connect();
   try {
@@ -65,6 +69,11 @@ export async function sweep(pool) {
         "DELETE FROM deleted_accounts WHERE deleted_at < now() - make_interval(days => $1)",
         [DELETED_KEEP_DAYS]
       );
+      // Its recipients go with it (ON DELETE CASCADE).
+      const broadcasts = await client.query(
+        "DELETE FROM broadcasts WHERE created_at < now() - make_interval(days => $1)",
+        [BROADCAST_KEEP_DAYS]
+      );
       // An anonymous account is its session: once the last one has expired or
       // been signed out, nobody can ever reach it again.
       const anonymous = await client.query(
@@ -79,6 +88,7 @@ export async function sweep(pool) {
         subscriptions_pruned: revoked.rowCount,
         anonymous_reaped: anonymous.rowCount,
         deleted_accounts_pruned: deleted.rowCount,
+        broadcasts_pruned: broadcasts.rowCount,
         partitions_dropped: dropped.length,
         dedupe_pruned: dedupe.rowCount,
         sessions_pruned: sessions.rowCount,

@@ -165,7 +165,7 @@ function countAudience(rows, texts) {
 // (app.ivrit.ai in a browser, the Android and iPhone apps), sent as one of the
 // sources, which the ivrit.ai app shows as a pop-up. Unlike an announcement it
 // has no audience of its own and no key: each is new, and broadcast_recipients
-// counts who it reached, who received it and who read it (see broadcasts.js for
+// counts who it reached, who received it, read it and opened a link in it (see broadcasts.js for
 // the app's side). It waits BROADCAST_DAYS for those who have not seen it.
 export const BROADCAST_DAYS = 14;
 const BROADCAST_LIMITS = { title: 120, body: 4000 };
@@ -490,7 +490,7 @@ export function adminRoutes(pool) {
   });
 
   // The latest broadcasts, each with how many it reached and how many of them
-  // received it and read it.
+  // received it, read it and opened a link in it.
   router.get("/api/admin/broadcasts", async (req, res, next) => {
     try {
       const { rows } = await pool.query(
@@ -498,7 +498,8 @@ export function adminRoutes(pool) {
                 count(r.user_sub)::int AS recipients,
                 coalesce(sum(r.devices), 0)::int AS devices,
                 count(r.received_at)::int AS received,
-                count(r.read_at)::int AS read
+                count(r.read_at)::int AS read,
+                count(r.clicked_at)::int AS clicked
            FROM broadcasts b LEFT JOIN broadcast_recipients r ON r.broadcast_id = b.id
           GROUP BY b.id
           ORDER BY b.created_at DESC

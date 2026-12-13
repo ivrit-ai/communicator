@@ -3,7 +3,8 @@ import { requireSameOrigin, requireSession } from "../auth-session.js";
 import { broadcastLang } from "./admin.js";
 
 // The app's side of an admin's broadcast (admin.js): the ones waiting for this
-// account, which the app shows as a pop-up, and word that it was read. Fetching
+// account, which the app shows as a pop-up, and word that it was read, or that a
+// link in it was opened. Fetching
 // them counts as received too: whichever device asked has them now, push or not.
 export function broadcastRoutes(pool) {
   const router = Router();
@@ -42,6 +43,23 @@ export function broadcastRoutes(pool) {
       const { rowCount } = await pool.query(
         `UPDATE broadcast_recipients
             SET read_at = coalesce(read_at, now()), received_at = coalesce(received_at, now())
+          WHERE broadcast_id = $1 AND user_sub = $2`,
+        [req.params.id, req.user.sub]
+      );
+      if (!rowCount) return res.status(404).json({ error: "not_found" });
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // A link in it was opened: read too, whether or not it was closed first.
+  router.post("/api/broadcasts/:id/click", requireSameOrigin, async (req, res, next) => {
+    try {
+      const { rowCount } = await pool.query(
+        `UPDATE broadcast_recipients
+            SET clicked_at = coalesce(clicked_at, now()), read_at = coalesce(read_at, now()),
+                received_at = coalesce(received_at, now())
           WHERE broadcast_id = $1 AND user_sub = $2`,
         [req.params.id, req.user.sub]
       );

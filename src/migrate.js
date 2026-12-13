@@ -243,7 +243,8 @@ CREATE TABLE IF NOT EXISTS broadcasts (
 
 -- Each account a broadcast was sent to, with the notification it went as and
 -- how many devices that was pushed to. received_at: a device acked it, or the
--- app fetched it to show; read_at: the app showed it and it was closed.
+-- app fetched it to show; read_at: the app showed it and it was closed;
+-- clicked_at: a link in it was opened. Kept 13 months (maintenance.js).
 CREATE TABLE IF NOT EXISTS broadcast_recipients (
   broadcast_id    text NOT NULL REFERENCES broadcasts(id) ON DELETE CASCADE,
   user_sub        text NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
@@ -252,6 +253,7 @@ CREATE TABLE IF NOT EXISTS broadcast_recipients (
   sent_at         timestamptz NOT NULL DEFAULT now(),
   received_at     timestamptz,
   read_at         timestamptz,
+  clicked_at      timestamptz,
   PRIMARY KEY (broadcast_id, user_sub)
 );
 CREATE INDEX IF NOT EXISTS broadcast_recipients_notification ON broadcast_recipients (notification_id);
