@@ -6,6 +6,11 @@ import { broadcastLang } from "./admin.js";
 // account, which the app shows as a pop-up, and word that it was read, or that a
 // link in it was opened. Fetching
 // them counts as received too: whichever device asked has them now, push or not.
+// What the app shows: the broadcast in the account's language.
+function shown(b, lang) {
+  return { id: b.id, title: b[`${lang}_title`], body: b[`${lang}_body`], url: b.url, lang, created_at: b.created_at };
+}
+
 export function broadcastRoutes(pool) {
   const router = Router();
   router.use("/api/broadcasts", requireSession(pool));
@@ -24,15 +29,26 @@ export function broadcastRoutes(pool) {
       res.json(
         rows
           .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1))
-          .map((b) => ({
-            id: b.id,
-            title: b[`${lang}_title`],
-            body: b[`${lang}_body`],
-            url: b.url,
-            lang,
-            created_at: b.created_at,
-          }))
+          .map((b) => shown(b, lang))
       );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // The broadcast a notification of this account's was (its notification
+  // tapped), read or not, expired or not.
+  router.get("/api/broadcasts/for/:notificationId", async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `UPDATE broadcast_recipients r SET received_at = coalesce(r.received_at, now())
+           FROM broadcasts b
+          WHERE b.id = r.broadcast_id AND r.user_sub = $1 AND r.notification_id = $2
+          RETURNING b.id, b.created_at, b.url, b.he_title, b.he_body, b.en_title, b.en_body, r.read_at`,
+        [req.user.sub, req.params.notificationId]
+      );
+      if (!rows.length) return res.status(404).json({ error: "not_found" });
+      res.json({ ...shown(rows[0], broadcastLang(req.user.locale)), read: rows[0].read_at !== null });
     } catch (err) {
       next(err);
     }

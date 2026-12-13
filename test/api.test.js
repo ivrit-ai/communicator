@@ -1428,6 +1428,42 @@ describe("broadcasts, to everyone with a device", () => {
     assert.equal((await app.call("GET", "/api/admin/broadcasts/history", { cookie: users.he.cookie })).status, 403);
   });
 
+  it("finds the broadcast a notification of the account's was, read or not, expired or not", async () => {
+    const ids = async (sub) =>
+      (await pool.query("SELECT notification_id, received_at FROM broadcast_recipients WHERE broadcast_id = $1 AND user_sub = $2", [first, sub])).rows[0];
+    const forUser = (id, auth) => app.call("GET", `/api/broadcasts/for/${encodeURIComponent(id)}`, auth);
+    // Read already (the app session read it), and expired now.
+    await pool.query("UPDATE broadcasts SET expires_at = now() - interval '1 second' WHERE id = $1", [first]);
+    const { rows: mine } = await pool.query(
+      "SELECT r.notification_id FROM broadcast_recipients r JOIN users u ON u.sub = r.user_sub WHERE r.broadcast_id = $1 AND u.email = 'broadcast@example.com'",
+      [first]
+    );
+    const viaApp = await forUser(mine[0].notification_id, { bearer: appSession(), origin: APP_ORIGIN });
+    assert.equal(viaApp.status, 200, viaApp.text);
+    assert.equal(viaApp.headers.get("access-control-allow-origin"), APP_ORIGIN);
+    assert.deepEqual(
+      { id: viaApp.json.id, title: viaApp.json.title, lang: viaApp.json.lang, read: viaApp.json.read },
+      { id: first, title: "שלום", lang: "he", read: true }
+    );
+    // Unread, and not yet received: received once asked for.
+    const unread = await createUser(pool, { locale: "en" });
+    await pool.query(
+      "INSERT INTO broadcast_recipients (broadcast_id, user_sub, notification_id) VALUES ($1, $2, 'tapped-1')",
+      [first, unread.sub]
+    );
+    const found = await forUser("tapped-1", { cookie: unread.cookie });
+    assert.deepEqual(
+      { title: found.json.title, body: found.json.body, url: found.json.url, lang: found.json.lang, read: found.json.read },
+      { title: "Hello", body: "Hello body", url: "https://app.ivrit.ai/", lang: "en", read: false }
+    );
+    assert.ok((await ids(unread.sub)).received_at);
+    // Another account's notification, or none at all.
+    assert.equal((await forUser((await ids(users.he.sub)).notification_id, { cookie: unread.cookie })).status, 404);
+    assert.equal((await forUser("no-such-notification", { cookie: unread.cookie })).status, 404);
+    assert.equal((await forUser("tapped-1", {})).status, 401);
+    await pool.query("UPDATE broadcasts SET expires_at = now() + interval '14 days' WHERE id = $1", [first]);
+  });
+
   it("lists every broadcast, newest first", async () => {
     const all = await list();
     const { rows } = await pool.query("SELECT count(*)::int AS n FROM broadcasts");

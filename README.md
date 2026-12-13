@@ -26,7 +26,8 @@ their WhatsApp number once, and Eliezer's transcripts arrive here instead of in 
   message, as a chosen source, to everyone with a device, whatever the push service
   (`POST /api/admin/broadcasts`, Hebrew and English texts, an optional https link). The app
   shows it as a pop-up: it fetches what waits for its account (`GET /api/broadcasts/pending`,
-  14 days) and says when it was read (`POST /api/broadcasts/:id/read`) or a link in it was
+  14 days), or the one whose notification was tapped, read or not
+  (`GET /api/broadcasts/for/:notificationId`), and says when it was read (`POST /api/broadcasts/:id/read`) or a link in it was
   opened (`POST /api/broadcasts/:id/click`). Who received it (a device acked it, or the app
   fetched it), read it and clicked it is kept beyond the messages' three days, for 13 months,
   and counted for admins: every broadcast (`GET /api/admin/broadcasts`), and one day by day
