@@ -244,7 +244,8 @@ CREATE TABLE IF NOT EXISTS broadcasts (
 -- Each account a broadcast was sent to, with the notification it went as and
 -- how many devices that was pushed to. received_at: a device acked it, or the
 -- app fetched it to show; read_at: the app showed it and it was closed;
--- clicked_at: a link in it was opened. Kept 13 months (maintenance.js).
+-- clicked_at: a link in it was opened. Kept 13 months, then counted into the
+-- broadcast's totals (maintenance.js).
 CREATE TABLE IF NOT EXISTS broadcast_recipients (
   broadcast_id    text NOT NULL REFERENCES broadcasts(id) ON DELETE CASCADE,
   user_sub        text NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
@@ -258,6 +259,18 @@ CREATE TABLE IF NOT EXISTS broadcast_recipients (
 );
 CREATE INDEX IF NOT EXISTS broadcast_recipients_notification ON broadcast_recipients (notification_id);
 CREATE INDEX IF NOT EXISTS broadcast_recipients_user ON broadcast_recipients (user_sub);
+
+-- A test broadcast went to the admin who sent it, alone, to try it on their own
+-- devices; in every other way it is a broadcast.
+ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS test boolean NOT NULL DEFAULT false;
+-- A broadcast's counts, frozen from its recipients when they are deleted, 13
+-- months on (maintenance.js): null until then. The broadcast itself is kept,
+-- with its text, which is ivrit.ai's own and names no one.
+ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS recipients_total int;
+ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS devices_total int;
+ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS received_total int;
+ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS read_total int;
+ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS clicked_total int;
 
 -- Deleted accounts, by a hash of their Google account id, for as long as a
 -- session from before could still be shown (DELETED_KEEP_DAYS): such a session

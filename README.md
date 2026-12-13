@@ -29,7 +29,10 @@ their WhatsApp number once, and Eliezer's transcripts arrive here instead of in 
   14 days) and says when it was read (`POST /api/broadcasts/:id/read`) or a link in it was
   opened (`POST /api/broadcasts/:id/click`). Who received it (a device acked it, or the app
   fetched it), read it and clicked it is kept beyond the messages' three days, for 13 months,
-  and counted for admins (`GET /api/admin/broadcasts`).
+  and counted for admins: every broadcast (`GET /api/admin/broadcasts`), and one day by day
+  in Israel (`GET /api/admin/broadcasts/:id`). After 13 months only its totals stay, with the
+  broadcast. A test broadcast (`test: true`) goes to the sending admin alone, to try it on
+  their own devices.
 - **Personal tokens.** "Scripts & API" tokens let your own scripts send you notifications
   with a single `POST /api/notify`.
 - **Delivery.** Web Push (VAPID) to every registered device, from a separate sender process

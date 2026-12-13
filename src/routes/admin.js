@@ -166,14 +166,35 @@ function countAudience(rows, texts) {
 // sources, which the ivrit.ai app shows as a pop-up. Unlike an announcement it
 // has no audience of its own and no key: each is new, and broadcast_recipients
 // counts who it reached, who received it, read it and opened a link in it (see broadcasts.js for
-// the app's side). It waits BROADCAST_DAYS for those who have not seen it.
+// the app's side). It waits BROADCAST_DAYS for those who have not seen it. A
+// test broadcast goes to the admin who sends it, alone.
 export const BROADCAST_DAYS = 14;
+// A broadcast's history, day by day in Israel, is drawn for at most this many
+// days; its recipients are gone after 13 months anyway (maintenance.js).
+const BROADCAST_HISTORY_DAYS = 400;
 const BROADCAST_LIMITS = { title: 120, body: 4000 };
 
 const WITH_DEVICES = `
   SELECT u.sub, u.locale, (SELECT count(*)::int FROM devices d WHERE d.user_sub = u.sub) AS devices
     FROM users u
    WHERE EXISTS (SELECT 1 FROM devices d WHERE d.user_sub = u.sub)`;
+
+// Each broadcast with its counts: from its recipients, or, once they are gone,
+// the totals frozen from them (maintenance.js).
+const BROADCAST_COUNTS = `
+  SELECT b.id, b.created_at, b.created_by, b.url, b.test, b.he_title, b.he_body, b.en_title, b.en_body,
+         b.expires_at, b.recipients_total,
+         coalesce(b.recipients_total, count(r.user_sub)::int) AS recipients,
+         coalesce(b.devices_total, coalesce(sum(r.devices), 0)::int) AS devices,
+         coalesce(b.received_total, count(r.received_at)::int) AS received,
+         coalesce(b.read_total, count(r.read_at)::int) AS read,
+         coalesce(b.clicked_total, count(r.clicked_at)::int) AS clicked
+    FROM broadcasts b LEFT JOIN broadcast_recipients r ON r.broadcast_id = b.id
+   GROUP BY b.id`;
+
+function broadcastItem({ he_title, he_body, en_title, en_body, recipients_total, ...row }) {
+  return { ...row, he: { title: he_title, body: he_body }, en: { title: en_title, body: en_body } };
+}
 
 // English for those who chose it, else Hebrew (Yiddish reads Hebrew script), as
 // announcements do.
@@ -426,25 +447,29 @@ export function adminRoutes(pool) {
   });
 
   // With dry_run, how many it would reach, and nothing sent. Without, the
-  // broadcast is made and each account with a device gets it, once.
+  // broadcast is made and each account with a device gets it, once. With test,
+  // the only account is the sender's own (if it has a device).
   router.post("/api/admin/broadcasts", requireSameOrigin, async (req, res, next) => {
     const parsed = readBroadcast(req.body ?? {});
     if (parsed.error) return res.status(400).json(parsed.error);
     const { url, texts, sourceId } = parsed.value;
+    const test = req.body.test === true;
     try {
       const { rows: sources } = await pool.query("SELECT id, name FROM sources WHERE id = $1 AND enabled", [sourceId]);
       if (!sources.length) return res.status(400).json(bad("source_id", "no_such_source"));
       const source = sources[0];
-      const { rows } = await pool.query(WITH_DEVICES);
+      const { rows } = test
+        ? await pool.query(`${WITH_DEVICES} AND u.sub = $1`, [req.user.sub])
+        : await pool.query(WITH_DEVICES);
       if (req.body.dry_run) {
-        return res.json({ dry_run: true, recipients: rows.length, devices: rows.reduce((n, r) => n + r.devices, 0) });
+        return res.json({ dry_run: true, test, recipients: rows.length, devices: rows.reduce((n, r) => n + r.devices, 0) });
       }
 
       const broadcastId = ulid();
       await pool.query(
-        `INSERT INTO broadcasts (id, created_by, source_id, url, he_title, he_body, en_title, en_body, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(days => $9))`,
-        [broadcastId, req.user.email, source.id, url, texts.he.title, texts.he.body, texts.en.title, texts.en.body, BROADCAST_DAYS]
+        `INSERT INTO broadcasts (id, created_by, source_id, url, he_title, he_body, en_title, en_body, expires_at, test)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(days => $9), $10)`,
+        [broadcastId, req.user.email, source.id, url, texts.he.title, texts.he.body, texts.en.title, texts.en.body, BROADCAST_DAYS, test]
       );
       let recipients = 0;
       let devices = 0;
@@ -482,36 +507,59 @@ export function adminRoutes(pool) {
         recipients++;
         devices += result;
       }
-      console.log(JSON.stringify({ msg: "broadcast_sent", id: broadcastId, source: source.id, recipients, devices }));
-      res.json({ id: broadcastId, recipients, devices });
+      console.log(JSON.stringify({ msg: "broadcast_sent", id: broadcastId, source: source.id, test, recipients, devices }));
+      res.json({ id: broadcastId, test, recipients, devices });
     } catch (err) {
       next(err);
     }
   });
 
-  // The latest broadcasts, each with how many it reached and how many of them
-  // received it, read it and opened a link in it.
+  // Every broadcast, newest first, each with how many it reached and how many of
+  // them received it, read it and opened a link in it.
   router.get("/api/admin/broadcasts", async (req, res, next) => {
     try {
-      const { rows } = await pool.query(
-        `SELECT b.id, b.created_at, b.created_by, b.url, b.he_title, b.he_body, b.en_title, b.en_body, b.expires_at,
-                count(r.user_sub)::int AS recipients,
-                coalesce(sum(r.devices), 0)::int AS devices,
-                count(r.received_at)::int AS received,
-                count(r.read_at)::int AS read,
-                count(r.clicked_at)::int AS clicked
-           FROM broadcasts b LEFT JOIN broadcast_recipients r ON r.broadcast_id = b.id
-          GROUP BY b.id
-          ORDER BY b.created_at DESC
-          LIMIT 50`
+      const { rows } = await pool.query(`${BROADCAST_COUNTS} ORDER BY b.created_at DESC, b.id DESC`);
+      res.json(rows.map(broadcastItem));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // One broadcast, with how many received, read and clicked it on each day from
+  // the day it was sent (in Israel; each day its own, not a running total).
+  // Once its recipients are gone (13 months on) only its totals are left.
+  router.get("/api/admin/broadcasts/:id", async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(`${BROADCAST_COUNTS} HAVING b.id = $1`, [req.params.id]);
+      if (!rows.length) return res.status(404).json({ error: "not_found" });
+      const item = broadcastItem(rows[0]);
+      if (rows[0].recipients_total !== null) return res.json({ ...item, days: [] });
+      const { rows: days } = await pool.query(
+        `WITH span AS (
+           SELECT (created_at AT TIME ZONE 'Asia/Jerusalem')::date AS first FROM broadcasts WHERE id = $1
+         ), days AS (
+           SELECT generate_series(first, least((now() AT TIME ZONE 'Asia/Jerusalem')::date, first + $2::int - 1), interval '1 day')::date AS day
+             FROM span
+         ), events AS (
+           SELECT (received_at AT TIME ZONE 'Asia/Jerusalem')::date AS day, 1 AS received, 0 AS read, 0 AS clicked
+             FROM broadcast_recipients WHERE broadcast_id = $1 AND received_at IS NOT NULL
+           UNION ALL
+           SELECT (read_at AT TIME ZONE 'Asia/Jerusalem')::date, 0, 1, 0
+             FROM broadcast_recipients WHERE broadcast_id = $1 AND read_at IS NOT NULL
+           UNION ALL
+           SELECT (clicked_at AT TIME ZONE 'Asia/Jerusalem')::date, 0, 0, 1
+             FROM broadcast_recipients WHERE broadcast_id = $1 AND clicked_at IS NOT NULL
+         )
+         SELECT to_char(d.day, 'YYYY-MM-DD') AS day,
+                coalesce(sum(e.received), 0)::int AS received,
+                coalesce(sum(e.read), 0)::int AS read,
+                coalesce(sum(e.clicked), 0)::int AS clicked
+           FROM days d LEFT JOIN events e ON e.day = d.day
+          GROUP BY d.day
+          ORDER BY d.day`,
+        [req.params.id, BROADCAST_HISTORY_DAYS]
       );
-      res.json(
-        rows.map(({ he_title, he_body, en_title, en_body, ...row }) => ({
-          ...row,
-          he: { title: he_title, body: he_body },
-          en: { title: en_title, body: en_body },
-        }))
-      );
+      res.json({ ...item, days });
     } catch (err) {
       next(err);
     }

@@ -1357,7 +1357,7 @@ describe("broadcasts, to everyone with a device", () => {
     assert.equal((await counts()).clicked, before.clicked + 2);
   });
 
-  it("is kept 13 months, then goes with who received it", async () => {
+  it("keeps who received it 13 months, then only its totals, with the broadcast", async () => {
     const make = async (days) => {
       const id = `old-${days}`;
       await pool.query(
@@ -1365,14 +1365,99 @@ describe("broadcasts, to everyone with a device", () => {
          VALUES ($1, now() - make_interval(days => $2), 'a@example.com', 'broadcaster', 't', '', 't', '', now())`,
         [id, days]
       );
-      await pool.query("INSERT INTO broadcast_recipients (broadcast_id, user_sub, notification_id) VALUES ($1, $2, $3)", [id, users.he.sub, `n-${days}`]);
+      await pool.query(
+        `INSERT INTO broadcast_recipients (broadcast_id, user_sub, notification_id, devices, received_at, read_at)
+         VALUES ($1, $2, $3, 2, now() - make_interval(days => $4), NULL), ($1, $5, $6, 1, NULL, NULL)`,
+        [id, users.he.sub, `n-${days}-a`, days, users.en.sub, `n-${days}-b`]
+      );
       return id;
     };
     const old = await make(396);
     const kept = await make(394);
     await sweep(pool);
-    const left = async (table, column) => (await pool.query(`SELECT ${column} FROM ${table} WHERE ${column} IN ($1, $2)`, [old, kept])).rows.map((r) => r[column]);
-    assert.deepEqual(await left("broadcasts", "id"), [kept]);
-    assert.deepEqual(await left("broadcast_recipients", "broadcast_id"), [kept]);
+    const rows = async (id) => (await pool.query("SELECT 1 FROM broadcast_recipients WHERE broadcast_id = $1", [id])).rowCount;
+    assert.equal(await rows(old), 0);
+    assert.equal(await rows(kept), 2);
+    const { rows: frozen } = await pool.query(
+      "SELECT recipients_total, devices_total, received_total, read_total, clicked_total FROM broadcasts WHERE id = $1",
+      [old]
+    );
+    assert.deepEqual(frozen[0], { recipients_total: 2, devices_total: 3, received_total: 1, read_total: 0, clicked_total: 0 });
+    const detail = (await app.call("GET", `/api/admin/broadcasts/${old}`, { cookie: admin.cookie })).json;
+    assert.deepEqual(
+      { recipients: detail.recipients, devices: detail.devices, received: detail.received, read: detail.read, clicked: detail.clicked, days: detail.days },
+      { recipients: 2, devices: 3, received: 1, read: 0, clicked: 0, days: [] }
+    );
+    assert.equal((await list()).find((b) => b.id === old).received, 1);
+    const live = (await list()).find((b) => b.id === kept);
+    assert.deepEqual({ recipients: live.recipients, devices: live.devices, received: live.received }, { recipients: 2, devices: 3, received: 1 });
+    // Swept again: nothing changes.
+    await sweep(pool);
+    assert.equal((await list()).find((b) => b.id === old).recipients, 2);
+  });
+
+  it("tells day by day, in Israel, how many received, read and clicked it", async () => {
+    const at = (daysAgo) => `(date_trunc('day', now() AT TIME ZONE 'Asia/Jerusalem') - make_interval(days => ${daysAgo}) + interval '12 hours') AT TIME ZONE 'Asia/Jerusalem'`;
+    await pool.query(
+      `INSERT INTO broadcasts (id, created_at, created_by, source_id, he_title, he_body, en_title, en_body, expires_at)
+       VALUES ('history', ${at(3)}, 'a@example.com', 'broadcaster', 't', '', 't', '', now())`
+    );
+    await pool.query(
+      `INSERT INTO broadcast_recipients (broadcast_id, user_sub, notification_id, received_at, read_at, clicked_at) VALUES
+         ('history', $1, 'h-1', ${at(3)}, ${at(2)}, ${at(2)}),
+         ('history', $2, 'h-2', ${at(1)}, NULL, NULL),
+         ('history', $3, 'h-3', ${at(0)}, NULL, NULL)`,
+      [users.he.sub, users.en.sub, users.none.sub]
+    );
+    const { rows: names } = await pool.query(
+      `SELECT to_char((now() AT TIME ZONE 'Asia/Jerusalem')::date - n, 'YYYY-MM-DD') AS day FROM generate_series(3, 0, -1) AS n`
+    );
+    const detail = await app.call("GET", "/api/admin/broadcasts/history", { cookie: admin.cookie });
+    assert.equal(detail.status, 200, detail.text);
+    assert.deepEqual(detail.json.days, [
+      { day: names[0].day, received: 1, read: 0, clicked: 0 },
+      { day: names[1].day, received: 0, read: 1, clicked: 1 },
+      { day: names[2].day, received: 1, read: 0, clicked: 0 },
+      { day: names[3].day, received: 1, read: 0, clicked: 0 },
+    ]);
+    assert.deepEqual(
+      { recipients: detail.json.recipients, received: detail.json.received, read: detail.json.read, clicked: detail.json.clicked, test: detail.json.test },
+      { recipients: 3, received: 3, read: 1, clicked: 1, test: false }
+    );
+    assert.equal((await app.call("GET", "/api/admin/broadcasts/nothing", { cookie: admin.cookie })).status, 404);
+    assert.equal((await app.call("GET", "/api/admin/broadcasts/history", { cookie: users.he.cookie })).status, 403);
+  });
+
+  it("lists every broadcast, newest first", async () => {
+    const all = await list();
+    const { rows } = await pool.query("SELECT count(*)::int AS n FROM broadcasts");
+    assert.equal(all.length, rows[0].n);
+    for (let i = 1; i < all.length; i++) assert.ok(new Date(all[i - 1].created_at) >= new Date(all[i].created_at));
+  });
+
+  it("a test goes to the admin who sends it, alone, and is a broadcast in every other way", async () => {
+    const dryNone = await send(broadcast({ test: true, dry_run: true }));
+    assert.deepEqual(dryNone.json, { dry_run: true, test: true, recipients: 0, devices: 0 });
+    await createDevice(pool, admin.sub, push);
+    const dry = await send(broadcast({ test: true, dry_run: true }));
+    assert.deepEqual(dry.json, { dry_run: true, test: true, recipients: 1, devices: 1 });
+    const sent = await send(broadcast({ test: true, he: text("בדיקה") }));
+    assert.equal(sent.status, 200, sent.text);
+    assert.deepEqual({ test: sent.json.test, recipients: sent.json.recipients, devices: sent.json.devices }, { test: true, recipients: 1, devices: 1 });
+    const { rows } = await pool.query("SELECT user_sub FROM broadcast_recipients WHERE broadcast_id = $1", [sent.json.id]);
+    assert.deepEqual(rows.map((r) => r.user_sub), [admin.sub]);
+    const [newest] = await list();
+    assert.deepEqual({ id: newest.id, test: newest.test }, { id: sent.json.id, test: true });
+    const pending = await app.call("GET", "/api/broadcasts/pending", { cookie: admin.cookie });
+    assert.ok(pending.json.some((b) => b.id === sent.json.id && b.title === "בדיקה"));
+    assert.equal((await app.call("POST", `/api/broadcasts/${sent.json.id}/click`, { cookie: admin.cookie })).status, 204);
+    const detail = (await app.call("GET", `/api/admin/broadcasts/${sent.json.id}`, { cookie: admin.cookie })).json;
+    assert.deepEqual({ received: detail.received, read: detail.read, clicked: detail.clicked }, { received: 1, read: 1, clicked: 1 });
+    assert.equal(detail.days.length, 1);
+    assert.deepEqual(
+      { received: detail.days[0].received, read: detail.days[0].read, clicked: detail.days[0].clicked },
+      { received: 1, read: 1, clicked: 1 }
+    );
+    assert.equal((await list()).find((b) => b.id === first).test, false);
   });
 });

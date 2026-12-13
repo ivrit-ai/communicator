@@ -20,8 +20,8 @@ const REVOKED_KEEP_DAYS = 30;
 // app renews none it has seen refused; a little more covers clock skew.
 const DELETED_KEEP_DAYS = 100;
 
-// An admin's broadcast, with who received, read and clicked it: 13 months, so a
-// year can be set against the one before.
+// Who received, read and clicked an admin's broadcast: 13 months, so a year can
+// be set against the one before. Then only its totals stay, with the broadcast.
 export const BROADCAST_KEEP_DAYS = 395;
 
 export async function sweep(pool) {
@@ -69,11 +69,30 @@ export async function sweep(pool) {
         "DELETE FROM deleted_accounts WHERE deleted_at < now() - make_interval(days => $1)",
         [DELETED_KEEP_DAYS]
       );
-      // Its recipients go with it (ON DELETE CASCADE).
-      const broadcasts = await client.query(
-        "DELETE FROM broadcasts WHERE created_at < now() - make_interval(days => $1)",
-        [BROADCAST_KEEP_DAYS]
-      );
+      // Totals frozen and recipients deleted together, or neither: a broadcast
+      // never shows counts its recipients no longer back, nor loses them.
+      await client.query("BEGIN");
+      let broadcasts;
+      try {
+        broadcasts = await client.query(
+          `UPDATE broadcasts b SET
+              recipients_total = (SELECT count(*) FROM broadcast_recipients r WHERE r.broadcast_id = b.id),
+              devices_total = (SELECT coalesce(sum(r.devices), 0) FROM broadcast_recipients r WHERE r.broadcast_id = b.id),
+              received_total = (SELECT count(r.received_at) FROM broadcast_recipients r WHERE r.broadcast_id = b.id),
+              read_total = (SELECT count(r.read_at) FROM broadcast_recipients r WHERE r.broadcast_id = b.id),
+              clicked_total = (SELECT count(r.clicked_at) FROM broadcast_recipients r WHERE r.broadcast_id = b.id)
+            WHERE b.recipients_total IS NULL AND b.created_at < now() - make_interval(days => $1)`,
+          [BROADCAST_KEEP_DAYS]
+        );
+        await client.query(
+          `DELETE FROM broadcast_recipients r USING broadcasts b
+            WHERE b.id = r.broadcast_id AND b.recipients_total IS NOT NULL`
+        );
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      }
       // An anonymous account is its session: once the last one has expired or
       // been signed out, nobody can ever reach it again.
       const anonymous = await client.query(
@@ -88,7 +107,7 @@ export async function sweep(pool) {
         subscriptions_pruned: revoked.rowCount,
         anonymous_reaped: anonymous.rowCount,
         deleted_accounts_pruned: deleted.rowCount,
-        broadcasts_pruned: broadcasts.rowCount,
+        broadcasts_frozen: broadcasts.rowCount,
         partitions_dropped: dropped.length,
         dedupe_pruned: dedupe.rowCount,
         sessions_pruned: sessions.rowCount,
