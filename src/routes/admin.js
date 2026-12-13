@@ -159,6 +159,57 @@ function countAudience(rows, texts) {
   };
 }
 
+// --- broadcasts
+//
+// A message from an admin to everyone with a device, whatever the push service
+// (app.ivrit.ai in a browser, the Android and iPhone apps), sent as one of the
+// sources, which the ivrit.ai app shows as a pop-up. Unlike an announcement it
+// has no audience of its own and no key: each is new, and broadcast_recipients
+// counts who it reached, who received it and who read it (see broadcasts.js for
+// the app's side). It waits BROADCAST_DAYS for those who have not seen it.
+export const BROADCAST_DAYS = 14;
+const BROADCAST_LIMITS = { title: 120, body: 4000 };
+
+const WITH_DEVICES = `
+  SELECT u.sub, u.locale, (SELECT count(*)::int FROM devices d WHERE d.user_sub = u.sub) AS devices
+    FROM users u
+   WHERE EXISTS (SELECT 1 FROM devices d WHERE d.user_sub = u.sub)`;
+
+// English for those who chose it, else Hebrew (Yiddish reads Hebrew script), as
+// announcements do.
+export function broadcastLang(locale) {
+  return locale === "en" ? "en" : "he";
+}
+
+// Characters, not bytes: the notification only ever carries a preview of the
+// body, and the app fetches the whole of it.
+function readBroadcastText(value, where) {
+  const out = {};
+  for (const name of ["title", "body"]) {
+    const v = value?.[name] ?? "";
+    if (typeof v !== "string") return { error: bad(`${where}.${name}`, `${name}_must_be_a_string`) };
+    const text = v.trim();
+    if (name === "title" && !text) return { error: bad(`${where}.title`, "title_required") };
+    if (text.length > BROADCAST_LIMITS[name]) return { error: bad(`${where}.${name}`, `${name}_too_long`) };
+    out[name] = text;
+  }
+  return { value: out };
+}
+
+function readBroadcast(body) {
+  const url = checkField("url", body.url);
+  if (url.error) return { error: { field: "url", ...url } };
+  if (url.value && !/^https:\/\//i.test(url.value)) return { error: bad("url", "url_must_be_https") };
+  const texts = {};
+  for (const lang of ["he", "en"]) {
+    const text = readBroadcastText(body[lang], lang);
+    if (text.error) return text;
+    texts[lang] = text.value;
+  }
+  const sourceId = typeof body.source_id === "string" ? body.source_id : "";
+  return { value: { url: url.value, texts, sourceId } };
+}
+
 const COLUMNS = `s.id, s.name, s.name_he, s.description, s.description_he, s.accent, s.icon_etag,
   s.link_methods, s.key_prefix, s.rate_per_minute, s.enabled, s.addresses_accounts, s.created_at,
   (SELECT count(*)::int FROM subscriptions x WHERE x.source_id = s.id AND x.revoked_at IS NULL) AS subscriptions`;
@@ -369,6 +420,97 @@ export function adminRoutes(pool) {
       }
       console.log(JSON.stringify({ msg: "announcement_sent", key, source: source.id, sent, devices }));
       res.json({ sent, devices, audience });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // With dry_run, how many it would reach, and nothing sent. Without, the
+  // broadcast is made and each account with a device gets it, once.
+  router.post("/api/admin/broadcasts", requireSameOrigin, async (req, res, next) => {
+    const parsed = readBroadcast(req.body ?? {});
+    if (parsed.error) return res.status(400).json(parsed.error);
+    const { url, texts, sourceId } = parsed.value;
+    try {
+      const { rows: sources } = await pool.query("SELECT id, name FROM sources WHERE id = $1 AND enabled", [sourceId]);
+      if (!sources.length) return res.status(400).json(bad("source_id", "no_such_source"));
+      const source = sources[0];
+      const { rows } = await pool.query(WITH_DEVICES);
+      if (req.body.dry_run) {
+        return res.json({ dry_run: true, recipients: rows.length, devices: rows.reduce((n, r) => n + r.devices, 0) });
+      }
+
+      const broadcastId = ulid();
+      await pool.query(
+        `INSERT INTO broadcasts (id, created_by, source_id, url, he_title, he_body, en_title, en_body, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(days => $9))`,
+        [broadcastId, req.user.email, source.id, url, texts.he.title, texts.he.body, texts.en.title, texts.en.body, BROADCAST_DAYS]
+      );
+      let recipients = 0;
+      let devices = 0;
+      for (const user of rows) {
+        const lang = broadcastLang(user.locale);
+        const at = Date.now();
+        const id = ulid(at);
+        const result = await withTx(pool, async (client) => {
+          // Claimed first, as announcements are: one notification an account.
+          const claimed = await client.query(
+            `INSERT INTO broadcast_recipients (broadcast_id, user_sub, notification_id)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+            [broadcastId, user.sub, id]
+          );
+          if (!claimed.rowCount) return null;
+          const pushed = await insertAndFanOut(client, {
+            createdAt: new Date(at),
+            id,
+            userSub: user.sub,
+            source: source.name,
+            sourceId: source.id,
+            title: texts[lang].title,
+            body: texts[lang].body || null,
+            url,
+            kind: "broadcast",
+            lang,
+          });
+          await client.query(
+            "UPDATE broadcast_recipients SET devices = $3 WHERE broadcast_id = $1 AND user_sub = $2",
+            [broadcastId, user.sub, pushed]
+          );
+          return pushed;
+        });
+        if (result === null) continue;
+        recipients++;
+        devices += result;
+      }
+      console.log(JSON.stringify({ msg: "broadcast_sent", id: broadcastId, source: source.id, recipients, devices }));
+      res.json({ id: broadcastId, recipients, devices });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // The latest broadcasts, each with how many it reached and how many of them
+  // received it and read it.
+  router.get("/api/admin/broadcasts", async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT b.id, b.created_at, b.created_by, b.url, b.he_title, b.he_body, b.en_title, b.en_body, b.expires_at,
+                count(r.user_sub)::int AS recipients,
+                coalesce(sum(r.devices), 0)::int AS devices,
+                count(r.received_at)::int AS received,
+                count(r.read_at)::int AS read
+           FROM broadcasts b LEFT JOIN broadcast_recipients r ON r.broadcast_id = b.id
+          GROUP BY b.id
+          ORDER BY b.created_at DESC
+          LIMIT 50`
+      );
+      res.json(
+        rows.map(({ he_title, he_body, en_title, en_body, ...row }) => ({
+          ...row,
+          he: { title: he_title, body: he_body },
+          en: { title: en_title, body: en_body },
+        }))
+      );
     } catch (err) {
       next(err);
     }

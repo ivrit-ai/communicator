@@ -223,6 +223,40 @@ CREATE TABLE IF NOT EXISTS announcement_sends (
   PRIMARY KEY (announcement, user_sub)
 );
 
+-- An admin's broadcast: one message to everyone with a device (any push
+-- service), which the ivrit.ai app shows as a pop-up, once. Kept, unlike the
+-- notifications it goes out as (three days): it waits for whoever has not seen
+-- it until expires_at (BROADCAST_DAYS), and who received it and who read it is
+-- counted here. The texts are plain; the app makes the links in them links.
+CREATE TABLE IF NOT EXISTS broadcasts (
+  id          text PRIMARY KEY,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  created_by  text NOT NULL,
+  source_id   text NOT NULL,
+  url         text,
+  he_title    text NOT NULL,
+  he_body     text NOT NULL,
+  en_title    text NOT NULL,
+  en_body     text NOT NULL,
+  expires_at  timestamptz NOT NULL
+);
+
+-- Each account a broadcast was sent to, with the notification it went as and
+-- how many devices that was pushed to. received_at: a device acked it, or the
+-- app fetched it to show; read_at: the app showed it and it was closed.
+CREATE TABLE IF NOT EXISTS broadcast_recipients (
+  broadcast_id    text NOT NULL REFERENCES broadcasts(id) ON DELETE CASCADE,
+  user_sub        text NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
+  notification_id text NOT NULL,
+  devices         int NOT NULL DEFAULT 0,
+  sent_at         timestamptz NOT NULL DEFAULT now(),
+  received_at     timestamptz,
+  read_at         timestamptz,
+  PRIMARY KEY (broadcast_id, user_sub)
+);
+CREATE INDEX IF NOT EXISTS broadcast_recipients_notification ON broadcast_recipients (notification_id);
+CREATE INDEX IF NOT EXISTS broadcast_recipients_user ON broadcast_recipients (user_sub);
+
 -- Deleted accounts, by a hash of their Google account id, for as long as a
 -- session from before could still be shown (DELETED_KEEP_DAYS): such a session
 -- is refused rather than making the account again, while signing in with Google

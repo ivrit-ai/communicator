@@ -37,6 +37,14 @@ export async function adoptAnonymous(client, anonSub, googleSub) {
   // Dedupe keys are per user and short-lived; merging them could collide on
   // the primary key for no benefit.
   await client.query("DELETE FROM dedupe WHERE user_sub = $1", [anonSub]);
+  // A broadcast waiting for the anonymous account waits for the Google one,
+  // unless that one has it already (the rest go with the anonymous account).
+  await client.query(
+    `UPDATE broadcast_recipients r SET user_sub = $2
+      WHERE r.user_sub = $1
+        AND NOT EXISTS (SELECT 1 FROM broadcast_recipients o WHERE o.broadcast_id = r.broadcast_id AND o.user_sub = $2)`,
+    [anonSub, googleSub]
+  );
   await client.query(
     "UPDATE users SET locale = COALESCE(users.locale, a.locale) FROM users a WHERE users.sub = $2 AND a.sub = $1",
     [anonSub, googleSub]

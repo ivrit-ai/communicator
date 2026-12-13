@@ -22,6 +22,13 @@ their WhatsApp number once, and Eliezer's transcripts arrive here instead of in 
   on Android who is not in the ivrit.ai app yet (an Android browser device or sign-in, and
   no device the app registered); a key makes each account get it once, ever
   (`/api/admin/announcements`).
+- **Broadcasts.** An admin (from the ivrit.ai app's admin page, with its session) sends one
+  message, as a chosen source, to everyone with a device, whatever the push service
+  (`POST /api/admin/broadcasts`, Hebrew and English texts, an optional https link). The app
+  shows it as a pop-up: it fetches what waits for its account (`GET /api/broadcasts/pending`,
+  14 days) and says when it was read (`POST /api/broadcasts/:id/read`). Who received it (a
+  device acked it, or the app fetched it) and who read it is kept beyond the messages' three
+  days, and counted for admins (`GET /api/admin/broadcasts`).
 - **Personal tokens.** "Scripts & API" tokens let your own scripts send you notifications
   with a single `POST /api/notify`.
 - **Delivery.** Web Push (VAPID) to every registered device, from a separate sender process

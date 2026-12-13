@@ -1204,3 +1204,139 @@ describe("retention", () => {
     }
   });
 });
+
+describe("broadcasts, to everyone with a device", () => {
+  const text = (title, body = `${title} body`) => ({ title, body });
+  const broadcast = (extra = {}) => ({ source_id: "broadcaster", url: "https://app.ivrit.ai/", he: text("שלום"), en: text("Hello"), ...extra });
+  const send = (body, cookie = admin.cookie) => app.call("POST", "/api/admin/broadcasts", { cookie, body });
+  const list = async () => (await app.call("GET", "/api/admin/broadcasts", { cookie: admin.cookie })).json;
+  const appSession = () =>
+    google.token({ iss: APP_ORIGIN, aud: "ivrit-app", sub: "google-broadcast", email: "broadcast@example.com" });
+  const users = {};
+  let first;
+
+  before(async () => {
+    await createSource({ ...ELIEZER, id: "broadcaster", name: "ivrit.ai" });
+    users.he = await createUser(pool);
+    users.heDevice = await createDevice(pool, users.he.sub, push);
+    users.en = await createUser(pool, { locale: "en" });
+    await createDevice(pool, users.en.sub, push);
+    users.none = await createUser(pool);
+    // The ivrit.ai app, signed in with its own session, its phone registered with Firebase.
+    assert.equal((await app.call("GET", "/api/me", { bearer: appSession(), origin: null })).status, 200);
+    const device = await app.call("POST", "/api/devices", {
+      bearer: appSession(),
+      origin: null,
+      body: { transport: "fcm", token: `fcm-${randomBytes(24).toString("base64url")}`, key: randomBytes(32).toString("base64url") },
+    });
+    assert.equal(device.status, 201, device.text);
+  });
+
+  it("is for admins only", async () => {
+    const user = await createUser(pool);
+    assert.equal((await send(broadcast(), user.cookie)).status, 403);
+    assert.equal((await app.call("GET", "/api/admin/broadcasts", { cookie: user.cookie })).status, 403);
+  });
+
+  it("refuses what it cannot send", async () => {
+    assert.equal((await send(broadcast({ url: "http://example.com" }))).json.field, "url");
+    assert.equal((await send(broadcast({ he: { body: "no title" } }))).json.field, "he.title");
+    assert.equal((await send(broadcast({ en: text("Hello", "x".repeat(4001)) }))).json.field, "en.body");
+    assert.equal((await send(broadcast({ source_id: "nowhere" }))).json.field, "source_id");
+  });
+
+  it("a dry run counts everyone with a device, and sends nothing", async () => {
+    const dry = await send(broadcast({ dry_run: true }));
+    assert.equal(dry.status, 200, dry.text);
+    const { rows } = await pool.query("SELECT count(DISTINCT user_sub)::int AS n, count(*)::int AS d FROM devices");
+    assert.deepEqual({ recipients: dry.json.recipients, devices: dry.json.devices }, { recipients: rows[0].n, devices: rows[0].d });
+    assert.equal((await list()).length, 0);
+  });
+
+  it("reaches everyone with a device, each in their language, as a broadcast", async () => {
+    const dry = await send(broadcast({ dry_run: true }));
+    const sent = await send(broadcast());
+    assert.equal(sent.status, 200, sent.text);
+    assert.equal(sent.json.recipients, dry.json.recipients);
+    assert.equal(sent.json.devices, dry.json.devices);
+    first = sent.json.id;
+    const got = async (sub) =>
+      (await pool.query("SELECT title, body, kind, lang, url, source_id FROM notifications WHERE user_sub = $1 AND kind = 'broadcast'", [sub])).rows;
+    assert.deepEqual(await got(users.he.sub), [
+      { title: "שלום", body: "שלום body", kind: "broadcast", lang: "he", url: "https://app.ivrit.ai/", source_id: "broadcaster" },
+    ]);
+    assert.equal((await got(users.en.sub))[0].title, "Hello");
+    assert.equal((await got(users.none.sub)).length, 0);
+    const { rows } = await pool.query("SELECT devices FROM broadcast_recipients WHERE broadcast_id = $1 AND user_sub = $2", [first, users.he.sub]);
+    assert.equal(rows[0].devices, 1);
+    const [listed] = await list();
+    assert.equal(listed.id, first);
+    assert.equal(listed.created_by, ADMIN_EMAIL);
+    assert.deepEqual(listed.he, text("שלום"));
+    assert.equal(listed.recipients, sent.json.recipients);
+    assert.equal(listed.received, 0);
+    assert.equal(listed.read, 0);
+    assert.ok(new Date(listed.expires_at) - new Date(listed.created_at) > 13.9 * 86_400_000);
+  });
+
+  it("counts as received once a device acks it", async () => {
+    const pushed = await waitFor(() => push.received.find((p) => users.heDevice.endpoint.endsWith(p.path)), { what: "the broadcast's push" });
+    const payload = decrypt(pushed, users.heDevice);
+    assert.equal(payload.t, "שלום");
+    const acked = await app.call("POST", "/api/ack", { origin: null, body: { i: payload.i, d: payload.d, k: payload.k } });
+    assert.equal(acked.status, 200);
+    assert.equal(acked.json.notification.kind, "broadcast");
+    assert.equal((await list())[0].received, 1);
+  });
+
+  it("waits for the app until read, which it reports, with its own session", async () => {
+    const pending = await app.call("GET", "/api/broadcasts/pending", { bearer: appSession(), origin: APP_ORIGIN });
+    assert.equal(pending.status, 200, pending.text);
+    assert.equal(pending.headers.get("access-control-allow-origin"), APP_ORIGIN);
+    assert.deepEqual(
+      pending.json.map(({ id, title, body, url, lang }) => ({ id, title, body, url, lang })),
+      [{ id: first, title: "שלום", body: "שלום body", url: "https://app.ivrit.ai/", lang: "he" }]
+    );
+    // Fetched by the app: received, though nothing was acked.
+    assert.equal((await list())[0].received, 2);
+    assert.equal((await app.call("GET", "/api/broadcasts/pending", { bearer: appSession(), origin: null })).json.length, 1);
+    const read = await app.call("POST", `/api/broadcasts/${first}/read`, { bearer: appSession(), origin: APP_ORIGIN });
+    assert.equal(read.status, 204);
+    assert.equal((await app.call("POST", `/api/broadcasts/${first}/read`, { bearer: appSession(), origin: null })).status, 204);
+    assert.deepEqual((await app.call("GET", "/api/broadcasts/pending", { bearer: appSession(), origin: null })).json, []);
+    const [listed] = await list();
+    assert.deepEqual({ received: listed.received, read: listed.read }, { received: 2, read: 1 });
+  });
+
+  it("in English for those who chose it; not for whoever it was not sent to", async () => {
+    const pending = await app.call("GET", "/api/broadcasts/pending", { cookie: users.en.cookie });
+    assert.deepEqual(pending.json.map((b) => [b.title, b.lang]), [["Hello", "en"]]);
+    assert.equal((await app.call("POST", `/api/broadcasts/${first}/read`, { cookie: users.none.cookie })).status, 404);
+    assert.deepEqual((await app.call("GET", "/api/broadcasts/pending", { cookie: users.none.cookie })).json, []);
+    assert.equal((await app.call("GET", "/api/broadcasts/pending")).status, 401);
+  });
+
+  it("follows an anonymous account into the Google account that adopts it", async () => {
+    const anonymous = await createUser(pool, { kind: "anonymous" });
+    await createDevice(pool, anonymous.sub, push);
+    const sent = await send(broadcast({ he: text("לאורח") }));
+    const google = await createUser(pool, { email: "adopter@example.com" });
+    const client = await pool.connect();
+    try {
+      await adoptAnonymous(client, anonymous.sub, google.sub);
+    } finally {
+      client.release();
+    }
+    const pending = await app.call("GET", "/api/broadcasts/pending", { cookie: google.cookie });
+    assert.ok(pending.json.some((b) => b.id === sent.json.id && b.title === "לאורח"));
+  });
+
+  it("stops waiting once it expires", async () => {
+    const second = await send(broadcast({ he: text("שוב") }));
+    const titles = async () => (await app.call("GET", "/api/broadcasts/pending", { cookie: users.he.cookie })).json.map((b) => b.title);
+    assert.deepEqual((await titles()).slice(-1), ["שוב"]);
+    await pool.query("UPDATE broadcasts SET expires_at = now() - interval '1 second' WHERE id = $1", [second.json.id]);
+    assert.ok(!(await titles()).includes("שוב"));
+    assert.ok((await titles()).includes("שלום"));
+  });
+});

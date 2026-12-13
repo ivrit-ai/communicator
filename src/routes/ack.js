@@ -45,6 +45,11 @@ export function ackRoutes(pool) {
             AND acked_at IS NULL`,
         [createdAt, id, deviceId]
       );
+      // A broadcast's notification: its account has received it.
+      await pool.query(
+        "UPDATE broadcast_recipients SET received_at = now() WHERE notification_id = $1 AND received_at IS NULL",
+        [id]
+      );
       // The push carried at most a preview. The signed ack proves this device
       // was sent this notification, which is exactly the right to read it in
       // full, with no session: the app may not have been opened in days.
